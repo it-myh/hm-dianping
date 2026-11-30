@@ -27,6 +27,8 @@ spring:
   # 配置Jackson
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
+    time-zone: GMT+8 # 时区配置，避免时间差问题
+    date-format: yyyy-MM-dd HH:mm:ss #这个格式只对Date生效，对JDK8:LocalDateTime无效
 # 配置Mybatis-Plus
 mybatis-plus:
   type-aliases-package: com.hmdp.entity # 别名扫描包
