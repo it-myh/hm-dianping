@@ -13,6 +13,8 @@ import com.hmdp.utils.RedisLockUtil;
 import com.hmdp.utils.UserHolder;
 import com.hmdp.utils.UserLockManager;
 import jakarta.annotation.Resource;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -37,8 +39,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private ISeckillVoucherService seckillVoucherService;
     @Autowired
     private RedisIdWorker redisIdWorker;
+    /*@Autowired
+    private RedisLockUtil redisLockUtil;*/
     @Autowired
-    private RedisLockUtil redisLockUtil;
+    private RedissonClient redissonClient;
 
     /**
      * 使用的是synchronized锁，实现一人一单核心逻辑(缺点就是锁在字符串常量池中，会占用内存空间，不能主动释放)
@@ -113,11 +117,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }*/
 
     /**
-     * 使用Redis实现分布式锁
+     * 使用Redis分布式锁实现一人一单核心逻辑
      * @param voucherId
      * @return
      */
-    @Override
+    /*@Override
     public Result seckillVoucher(Long voucherId) {
         // 1. 获取秒杀优惠券
         SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
@@ -152,9 +156,54 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             if(uuid != null){
                 redisLockUtil.unlock(lock, uuid);
             }
+            // 6. 这里实现了lua脚本的释放锁逻辑，就不用再手动释放锁了
+            redisLockUtil.unlock(lock, uuid);
+        }
+    }*/
+
+    /**
+     * 使用Redisson实现一人一单核心逻辑
+     * @param voucherId
+     * @return
+     */
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        // 1. 获取秒杀优惠券
+        SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
+        // 2. 获取秒杀的有效时间，然后判断是否在有效时间内
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(seckillVoucher.getBeginTime()) || now.isAfter(seckillVoucher.getEndTime())) {
+            return Result.fail("秒杀优惠券已过期");
+        }
+        // 3. 判断库存是否充足
+        if (seckillVoucher.getStock() <= 0) {
+            return Result.fail("秒杀优惠券库存不足");
+        }
+        // 5. 设置Redisson分布式锁，一人只能抢购一次
+        Long userId = UserHolder.getUser().getId();
+        // 5.1 设置锁的key,设置锁
+        String lockKey = "lock:voucher:" + userId + ":" + voucherId;
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean acquire = false;
+        try {
+            // 自带回旋锁，在300ms内会自动重试获取锁，然后自带看门狗，业务没有执行完成，会自动续期锁的时间
+            acquire = lock.tryLock(300, TimeUnit.MILLISECONDS);
+            if (!acquire) {
+                return Result.fail("抢购繁忙，请稍后重试");
+            }
+            // ✅ 必须用代理对象调用，@Transactional 才会生效！！
+            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+            return proxy.createVoucherOrder(voucherId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Result.fail("请求中断，请重试");
+        } finally {
+            // 6. 释放锁
+            if (acquire) {
+                lock.unlock();
+            }
         }
     }
-
     @Transactional(rollbackFor = Exception.class)
     public Result createVoucherOrder(Long voucherId) {
         // 7. 判断该用户是否已经下过该优惠券订单（一人一单核心逻辑）（也可以使用count>0判断）
