@@ -34,9 +34,6 @@ import jakarta.servlet.http.HttpSession;
 @RestController
 @RequestMapping("/user")
 public class UserController {
-    @Autowired
-    StringRedisTemplate stringRedisTemplate;
-
     @Resource
     private IUserService userService;
 

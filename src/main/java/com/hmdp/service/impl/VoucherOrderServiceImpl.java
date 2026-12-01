@@ -9,13 +9,17 @@ import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.RedisIdWorker;
+import com.hmdp.utils.RedisLockUtil;
 import com.hmdp.utils.UserHolder;
 import com.hmdp.utils.UserLockManager;
+import jakarta.annotation.Resource;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -33,6 +37,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private ISeckillVoucherService seckillVoucherService;
     @Autowired
     private RedisIdWorker redisIdWorker;
+    @Autowired
+    private RedisLockUtil redisLockUtil;
 
     /**
      * 使用的是synchronized锁，实现一人一单核心逻辑(缺点就是锁在字符串常量池中，会占用内存空间，不能主动释放)
@@ -66,7 +72,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      * @param voucherId
      * @return
      */
-    @Override
+    /*@Override
     public Result seckillVoucher(Long voucherId) {
         // 1. 获取秒杀优惠券
         SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
@@ -103,6 +109,49 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             }
             // 7. 将用户对应的锁从Map中删除，避免内存堆积
             UserLockManager.removeLock(userId);
+        }
+    }*/
+
+    /**
+     * 使用Redis实现分布式锁
+     * @param voucherId
+     * @return
+     */
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        // 1. 获取秒杀优惠券
+        SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
+        // 2. 获取秒杀的有效时间，然后判断是否在有效时间内
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(seckillVoucher.getBeginTime()) || now.isAfter(seckillVoucher.getEndTime())) {
+            return Result.fail("秒杀优惠券已过期");
+        }
+        // 3. 判断库存是否充足
+        if (seckillVoucher.getStock() <= 0) {
+            return Result.fail("秒杀优惠券库存不足");
+        }
+
+        // 5. 设置Redis分布式锁，一人只能抢购一次
+        Long userId = UserHolder.getUser().getId();
+        // 5.1 设置锁的key
+        String lock = "lock:voucher:" + userId + ":" + voucherId;
+        // 5.2 设置默认没有线程拿到锁，uuid就是线程的唯一标识
+        String uuid = null;
+        try {
+            // 尝试获取锁，超时300ms返回false，说明有其他线程正在抢购
+            // 如果获取成功，说明当前线程是第一个抢购的，继续执行后续操作
+            uuid = redisLockUtil.tryLock(lock, 300, TimeUnit.MILLISECONDS);
+            if (uuid == null) {
+                return Result.fail("抢购繁忙，请稍后重试");
+            }
+            // ✅ 必须用代理对象调用，@Transactional 才会生效！！
+            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+            return proxy.createVoucherOrder(voucherId);
+        } finally {
+            // 6. 释放锁
+            if(uuid != null){
+                redisLockUtil.unlock(lock, uuid);
+            }
         }
     }
 
