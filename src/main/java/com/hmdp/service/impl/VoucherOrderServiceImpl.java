@@ -1,5 +1,6 @@
 package com.hmdp.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.SeckillVoucher;
 import com.hmdp.entity.VoucherOrder;
@@ -9,11 +10,14 @@ import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
+import com.hmdp.utils.UserLockManager;
+import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
 import java.time.LocalDateTime;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * <p>
@@ -30,8 +34,12 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Autowired
     private RedisIdWorker redisIdWorker;
 
-    @Override
-    @Transactional(rollbackFor = Exception.class)
+    /**
+     * 使用的是synchronized锁，实现一人一单核心逻辑(缺点就是锁在字符串常量池中，会占用内存空间，不能主动释放)
+     * @param voucherId
+     * @return
+     */
+    /*@Override
     public Result seckillVoucher(Long voucherId) {
         // 1. 获取秒杀优惠券
         SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
@@ -44,24 +52,89 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if (seckillVoucher.getStock() <= 0) {
             return Result.fail("秒杀优惠券库存不足");
         }
-        // 4. 减少库存
+        // 5. 加锁，一人只能抢购一次
+        Long userId = UserHolder.getUser().getId();
+        synchronized (userId.toString().intern()) {
+            // 6. 创建IVoucherOrderService的代理对象，才能实现事务管理
+            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+            return proxy.createVoucherOrder(voucherId);
+        }
+    }*/
+
+    /**
+     * 使用ConcurrentHashMap + ReentrantLock实现一人一单核心逻辑（可以控制超时时间，然后可以移除该用户对应的锁，避免内存堆积）
+     * @param voucherId
+     * @return
+     */
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        // 1. 获取秒杀优惠券
+        SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
+        // 2. 获取秒杀的有效时间，然后判断是否在有效时间内
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(seckillVoucher.getBeginTime()) || now.isAfter(seckillVoucher.getEndTime())) {
+            return Result.fail("秒杀优惠券已过期");
+        }
+        // 3. 判断库存是否充足
+        if (seckillVoucher.getStock() <= 0) {
+            return Result.fail("秒杀优惠券库存不足");
+        }
+        // 5. 加锁，一人只能抢购一次
+        Long userId = UserHolder.getUser().getId();
+        ReentrantLock userLock = UserLockManager.getLock(userId);
+        boolean acquire = false;
+        try {
+            // 尝试获取锁，超时300ms返回false，说明有其他线程正在抢购
+            // 如果获取成功，说明当前线程是第一个抢购的，继续执行后续操作
+            acquire = userLock.tryLock(300, TimeUnit.MILLISECONDS);
+            if (!acquire) {
+                return Result.fail("抢购繁忙，请稍后重试");
+            }
+            // ✅ 必须用代理对象调用，@Transactional 才会生效！！
+            IVoucherOrderService proxy = (IVoucherOrderService) AopContext.currentProxy();
+            return proxy.createVoucherOrder(voucherId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Result.fail("请求中断，请重试");
+        } finally {
+            // 6. 释放锁
+            if (acquire) {
+                userLock.unlock();
+            }
+            // 7. 将用户对应的锁从Map中删除，避免内存堆积
+            UserLockManager.removeLock(userId);
+        }
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Result createVoucherOrder(Long voucherId) {
+        // 7. 判断该用户是否已经下过该优惠券订单（一人一单核心逻辑）（也可以使用count>0判断）
+        // 7.1. 从数据库中查询该用户是否已购买过该优惠券
+        VoucherOrder voucherOrder = getOne(new LambdaQueryWrapper<VoucherOrder>()
+                .eq(VoucherOrder::getUserId, UserHolder.getUser().getId())
+                .eq(VoucherOrder::getVoucherId, voucherId));
+        // 7.2. 如果查询到订单，说明用户购买过该优惠券，返回失败
+        if (voucherOrder != null) {
+            return Result.fail("已购买过该优惠券!");
+        }
+        // 8. 减少库存
         boolean success = seckillVoucherService.update().setSql("stock = stock - 1").eq("voucher_id", voucherId).gt("stock", 0).update();
         if (!success) {
             return Result.fail("秒杀优惠券库存不足");
         }
-        // 5. 保存订单
-        VoucherOrder voucherOrder = new VoucherOrder();
+        // 9. 保存订单
+        VoucherOrder newVoucherOrder = new VoucherOrder();
         // 设置订单id
         long id = redisIdWorker.nextId("order");
-        voucherOrder.setId(id);
+        newVoucherOrder.setId(id);
         // 设置购买的代金券id
-        voucherOrder.setVoucherId(voucherId);
+        newVoucherOrder.setVoucherId(voucherId);
         // 设置下单用户id
         Long userId = UserHolder.getUser().getId();
-        voucherOrder.setUserId(userId);
-        // 6. 插入用户抢购到的优惠劵订单
-        save(voucherOrder);
-        // 7. 返回订单id
+        newVoucherOrder.setUserId(userId);
+        // 10. 插入用户抢购到的优惠劵订单
+        save(newVoucherOrder);
+        // 11. 返回订单id
         return Result.ok(id);
     }
 }
