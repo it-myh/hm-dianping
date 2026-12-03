@@ -31,4 +31,22 @@ public class ThreadPoolConfig {
                 new ThreadPoolExecutor.CallerRunsPolicy() // 拒绝策略：队列满了，由调用线程自己执行任务，不丢任务、不抛异常
         );
     }
+
+    /**
+     * 秒杀订单处理线程池
+     * 用途：处理秒杀订单，确保高并发场景下的订单处理效率
+     * @Bean("seckillOrderPool") 指定bean名称，注入时通过名字匹配，防止和其他线程池冲突
+     * @return 线程池实例
+     */
+    @Bean("seckillOrderPool")
+    public ExecutorService seckillOrderPool() {
+        return new ThreadPoolExecutor(
+                2,                      // 核心线程
+                5,                      // 最大线程，数据库连接数有限，不要设太大
+                10L,                    // 非核心线程空闲存活时间
+                TimeUnit.SECONDS,      // 时间单位：秒，空闲超过10s，回收多余非核心线程
+                new LinkedBlockingQueue<>(300), // 等待队列容量，根据压测调整
+                new ThreadPoolExecutor.CallerRunsPolicy() // 拒绝策略：队列满了，由调用线程自己执行任务，不丢任务、不抛异常
+        );
+    }
 }

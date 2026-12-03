@@ -12,18 +12,30 @@ import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.RedisLockUtil;
 import com.hmdp.utils.UserHolder;
 import com.hmdp.utils.UserLockManager;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+
+import static com.hmdp.utils.RedisConstants.SECKILL_ORDER_KEY;
+import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
 
 /**
  * <p>
@@ -34,16 +46,51 @@ import java.util.concurrent.locks.ReentrantLock;
  * @since 2021-12-22
  */
 @Service
+@Slf4j
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
     @Autowired
     private ISeckillVoucherService seckillVoucherService;
     @Autowired
     private RedisIdWorker redisIdWorker;
+    @Autowired
+    private StringRedisTemplate stringRedisTemplate;
     /*@Autowired
     private RedisLockUtil redisLockUtil;*/
-    @Autowired
-    private RedissonClient redissonClient;
-
+    /*@Autowired
+    private RedissonClient redissonClient;*/
+    // 加载lua脚本
+    private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
+    // 类一旦加载，就加载lua脚本，先于其他方法执行
+    static {
+        // new 一个DefaultRedisScript对象，用于加载lua脚本
+        SECKILL_SCRIPT = new DefaultRedisScript<>();
+        // 设置lua脚本的位置，这里是类路径下的SeckillVoucherOrder.lua文件
+        SECKILL_SCRIPT.setLocation(new ClassPathResource("SeckillVoucherOrder.lua"));
+        // 设置结果类型，这里是Long类型,
+        // 0表示该用户有抢购资格，1表示该库存不足，2表示用户已抢购过
+        SECKILL_SCRIPT.setResultType(Long.class);
+    }
+    // 开启异步线程，用于处理订单信息
+    // 阻塞队列，保存待落库订单任务
+    private final BlockingQueue<VoucherOrder> orderTaskQueue = new LinkedBlockingQueue<>(1024 * 1024);
+    @Resource(name = "seckillOrderPool")
+    private ExecutorService seckillOrderPool;
+    // 类初始化的时候启动一个后台线程，专门异步落库
+    /*@PostConstruct
+    public void startConsumeThread() {
+        new Thread(() -> {
+            while (true) {
+                try {
+                    // 队列为空就阻塞等待
+                    VoucherOrder order = orderTaskQueue.take();
+                    // 真正写数据库
+                    save(order);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, "seckill-order-consumer").start();
+    }*/
     /**
      * 使用的是synchronized锁，实现一人一单核心逻辑(缺点就是锁在字符串常量池中，会占用内存空间，不能主动释放)
      * @param voucherId
@@ -166,7 +213,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
      * @param voucherId
      * @return
      */
-    @Override
+    /*@Override
     public Result seckillVoucher(Long voucherId) {
         // 1. 获取秒杀优惠券
         SeckillVoucher seckillVoucher = seckillVoucherService.getById(voucherId);
@@ -203,6 +250,61 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 lock.unlock();
             }
         }
+    }*/
+
+    /**
+     * 使用lua脚本实现秒杀资格校验和扣库存
+     * 然后将订单信息丢入队列，等待异步处理，后续业务逻辑继续执行
+     * @param voucherId
+     * @return
+     */
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        // 1. 定义库存key和下单集合key,以及用户id
+        String stockKey = SECKILL_STOCK_KEY + voucherId;
+        String orderKey = SECKILL_ORDER_KEY + voucherId;
+        Long userId = UserHolder.getUser().getId();
+
+        // 2. 使用lua脚本实现秒杀资格校验和扣库存
+        Long result = stringRedisTemplate.execute(SECKILL_SCRIPT, List.of(stockKey, orderKey), userId.toString());
+        int code = result.intValue();
+        // 3. 判断result的结果1，2直接返回错误信息，0返回成功
+        // 3.1 result==1,返回错误信息，库存不足
+        if (code == 1) {
+            return Result.fail("秒杀优惠券库存不足");
+        }
+        // 3.2 result==2,返回错误信息，用户已购买过该优惠券
+        if (code == 2) {
+            return Result.fail("不能重复抢购，一人一单");
+        }
+
+        // 4. 说明用户抢购成功逻辑执行完成，设置订单信息
+        VoucherOrder voucherOrder = new VoucherOrder();
+        // 设置订单id
+        long id = redisIdWorker.nextId("order");
+        voucherOrder.setId(id);
+        // 设置购买的代金券id
+        voucherOrder.setVoucherId(voucherId);
+        // 设置下单用户id
+        voucherOrder.setUserId(userId);
+
+        // 5. 将订单信息丢入队列，等待异步处理，后续业务逻辑继续执行
+        /*boolean success = orderTaskQueue.offer(voucherOrder);
+        if(!success){
+            return Result.fail("业务繁忙，请稍后重试");
+        }*/
+        seckillOrderPool.execute(() -> {
+            try {
+                save(voucherOrder);
+                log.info("秒杀订单创建成功，订单id：{}", id);
+            } catch (Exception e) {
+                // 异常记录日志，后续可以做补偿、消息重试等操作
+                log.error("秒杀订单创建失败，订单id：{}", id, e);
+            }
+        });
+
+        // 6. 直接返回订单id
+        return Result.ok(id);
     }
     @Transactional(rollbackFor = Exception.class)
     public Result createVoucherOrder(Long voucherId) {
