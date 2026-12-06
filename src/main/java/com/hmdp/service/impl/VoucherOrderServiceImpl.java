@@ -8,11 +8,9 @@ import com.hmdp.mapper.VoucherOrderMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.hmdp.utils.RedisIdWorker;
-import com.hmdp.utils.RedisLockUtil;
-import com.hmdp.utils.UserHolder;
-import com.hmdp.utils.UserLockManager;
+import com.hmdp.utils.*;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -20,13 +18,19 @@ import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.RedisSystemException;
+import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -70,11 +74,77 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         // 0表示该用户有抢购资格，1表示该库存不足，2表示用户已抢购过
         SECKILL_SCRIPT.setResultType(Long.class);
     }
+    // 优雅关闭标志：@PreDestroy 时置为 false，循环检测到后退出
+    private volatile boolean running = true;
+
+    /**
+     * 后台消费线程：XREADGROUP 消费 Stream，数据库落库 + XACK
+     */
+    @PostConstruct
+    public void streamConsumer() {
+        new Thread(() -> {
+            while (running) {
+                try {
+                    List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
+                            Consumer.from(RedisConstants.STREAM_ORDER_GROUP, RedisConstants.STREAM_ORDER_CONSUMER),
+                            StreamReadOptions.empty()
+                                    .count(1)
+                                    .block(Duration.ofMillis(RedisConstants.STREAM_READ_BLOCK_MS)),
+                            StreamOffset.create(RedisConstants.STREAM_ORDER_QUEUE, ReadOffset.lastConsumed())
+                    );
+                    if (records == null || records.isEmpty()) {
+                        continue;
+                    }
+
+                    MapRecord<String, Object, Object> record = records.get(0);
+                    Map<Object, Object> value = record.getValue();
+                    Long orderId   = Long.parseLong(value.get("id").toString());
+                    Long voucherId = Long.parseLong(value.get("voucherId").toString());
+                    Long userId    = Long.parseLong(value.get("userId").toString());
+
+                    createOrderDb(orderId, userId, voucherId);
+
+                    stringRedisTemplate.opsForStream()
+                            .acknowledge(RedisConstants.STREAM_ORDER_QUEUE, RedisConstants.STREAM_ORDER_GROUP, record.getId());
+
+                } catch (RuntimeException e) {
+                    String msg = String.valueOf(e.getMessage());
+                    boolean connClosed = e instanceof IllegalStateException
+                            || e instanceof RedisSystemException
+                            || e instanceof RedisConnectionFailureException
+                            || msg.contains("Connection closed")
+                            || msg.contains("was destroyed")
+                            || msg.contains("Connection failure")
+                            || msg.contains("Unable to connect");
+
+                    if (connClosed) {
+                        if (!running) {
+                            log.info("应用正在关闭，Stream 消费者线程退出");
+                        } else {
+                            log.info("Redis 连接已关闭，Stream 消费者线程退出");
+                        }
+                        break;
+                    }
+
+                    log.error("stream消费异常，消息留在pending等待重试", e);
+                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                }
+            }
+            log.info("Stream 消费者线程已完全退出");
+        }, "stream-order-consumer").start();
+    }
+
+    @PreDestroy
+    public void shutdownConsumer() {
+        log.info("Spring 容器即将关闭，通知 Stream 消费者线程退出...");
+        running = false;
+        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+    }
     // 开启异步线程，用于处理订单信息
     // 阻塞队列，保存待落库订单任务
-    private final BlockingQueue<VoucherOrder> orderTaskQueue = new LinkedBlockingQueue<>(1024 * 1024);
-    @Resource(name = "seckillOrderPool")
-    private ExecutorService seckillOrderPool;
+    // private final BlockingQueue<VoucherOrder> orderTaskQueue = new LinkedBlockingQueue<>(1024 * 1024);
+    /*@Resource(name = "seckillOrderPool")
+    private ExecutorService seckillOrderPool;*/
     // 类初始化的时候启动一个后台线程，专门异步落库
     /*@PostConstruct
     public void startConsumeThread() {
@@ -254,11 +324,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     /**
      * 使用lua脚本实现秒杀资格校验和扣库存
-     * 然后将订单信息丢入队列，等待异步处理，后续业务逻辑继续执行
+     * 然后将订单信息丢入Java自带的BlockingQueue队列，等待异步处理，后续业务逻辑继续执行
      * @param voucherId
      * @return
      */
-    @Override
+    /*@Override
     public Result seckillVoucher(Long voucherId) {
         // 1. 定义库存key和下单集合key,以及用户id
         String stockKey = SECKILL_STOCK_KEY + voucherId;
@@ -292,7 +362,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         /*boolean success = orderTaskQueue.offer(voucherOrder);
         if(!success){
             return Result.fail("业务繁忙，请稍后重试");
-        }*/
+        }
         seckillOrderPool.execute(() -> {
             try {
                 save(voucherOrder);
@@ -305,7 +375,73 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
         // 6. 直接返回订单id
         return Result.ok(id);
+    }*/
+
+    /**
+     * 秒杀入口：Lua 校验 + 推送到 Redis Stream
+     */
+    @Override
+    public Result seckillVoucher(Long voucherId) {
+        // 拼三个key
+        String stockKey = RedisConstants.SECKILL_STOCK_KEY + voucherId;
+        String orderKey = RedisConstants.SECKILL_ORDER_KEY + voucherId;
+        String streamKey = RedisConstants.STREAM_ORDER_QUEUE;
+
+        // 获取当前登录用户id
+        Long userId = UserHolder.getUser().getId();
+        // 生成全局唯一订单id（RedisIdWorker，雪花id）
+        long orderId = redisIdWorker.nextId("order");
+
+        // 把key和参数传给lua脚本执行
+        List<String> keys = List.of(stockKey, orderKey, streamKey);
+        Long res = stringRedisTemplate.execute(
+                SECKILL_SCRIPT,
+                keys,
+                userId.toString(),
+                voucherId.toString(),
+                String.valueOf(orderId)
+        );
+
+        int code = res.intValue();
+        if (code == 1) {
+            return Result.fail("秒杀优惠券库存不足");
+        }
+        if (code == 2) {
+            return Result.fail("不能重复抢购，一人一单");
+        }
+        // lua执行成功，消息已经进stream，直接返回，不用等数据库
+        return Result.ok("抢购提交成功，正在处理订单，订单号：" + orderId);
     }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void createOrderDb(Long orderId, Long userId, Long voucherId) {
+        // 数据库兜底：防止 Redis 和 DB 不一致
+        VoucherOrder exist = getOne(new LambdaQueryWrapper<VoucherOrder>()
+                .eq(VoucherOrder::getUserId, userId)
+                .eq(VoucherOrder::getVoucherId, voucherId));
+        if (exist != null) {
+            log.warn("订单已经存在，跳过落库 userId:{},voucherId:{}", userId, voucherId);
+            return;
+        }
+        // 数据库层面扣库存，加库存大于0判断，兜底防超卖
+        boolean deduct = seckillVoucherService.update()
+                .setSql("stock = stock - 1")
+                .eq("voucher_id", voucherId)
+                .gt("stock", 0)
+                .update();
+        if (!deduct) {
+            throw new RuntimeException("数据库库存不足，订单回滚");
+        }
+        VoucherOrder order = new VoucherOrder();
+        order.setId(orderId);
+        order.setUserId(userId);
+        order.setVoucherId(voucherId);
+        save(order);
+        log.info("订单落库成功 orderId:{}", orderId);
+    }
+
+
+
     @Transactional(rollbackFor = Exception.class)
     public Result createVoucherOrder(Long voucherId) {
         // 7. 判断该用户是否已经下过该优惠券订单（一人一单核心逻辑）（也可以使用count>0判断）
