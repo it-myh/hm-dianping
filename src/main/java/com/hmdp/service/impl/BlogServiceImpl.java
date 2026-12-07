@@ -1,8 +1,10 @@
 package com.hmdp.service.impl;
 
-import cn.hutool.core.util.BooleanUtil;
+import cn.hutool.core.bean.BeanUtil;
+import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
 import com.hmdp.entity.User;
 import com.hmdp.mapper.BlogMapper;
@@ -14,9 +16,10 @@ import com.hmdp.utils.UserHolder;
 import jakarta.annotation.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
-
+import java.util.Collections;
 import java.util.List;
-
+import java.util.Set;
+import java.util.stream.Collectors;
 import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
 
 /**
@@ -35,6 +38,11 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     private StringRedisTemplate stringRedisTemplate;
 
     @Override
+    /**
+     * 查询热门博客
+     * @param current 当前页码
+     * @return
+     */
     public Result queryHotBlog(Integer current) {
         // 根据用户查询
         Page<Blog> page = query()
@@ -50,6 +58,11 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     }
 
     @Override
+    /**
+     * 查询博客
+     * @param id 博客id
+     * @return
+     */
     public Result queryBlogById(Long id) {
         // 1.查询博客
         Blog blog = getById(id);
@@ -60,52 +73,88 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         return Result.ok(blog);
     }
 
-    private void isBlogLiked(Blog blog) {
-        // 1.获取用户是否存在
-        Long userId = UserHolder.getUser().getId();
-        // 2. 判断用户是否点赞过了
-        // 2.1. 从redis中查询用户是否点赞过了
-        Boolean isLike = stringRedisTemplate.opsForSet().isMember(BLOG_LIKED_KEY + blog.getId(), userId.toString());
-        // 2.2. 如果点赞过了，将isLike设置为true，否则设置为false
-        blog.setIsLike(BooleanUtil.isTrue(isLike));
-    }
 
+    /**
+     * 点赞
+     * @param id 博客id
+     * @return
+     */
     @Override
     public Result likeBlog(Long id) {
         // 1.获取用户是否存在
-        Long userId = UserHolder.getUser().getId();
-        if(userId == null){
+        UserDTO user = UserHolder.getUser();
+        if(user == null){
             return Result.fail("请先登录！");
         }
+        Long userId = user.getId();
         // 2.查询博客是否存在
         Blog blog = getById(id);
         if (blog == null) {
             return Result.fail("博客不存在");
         }
         // 3.判断用户是否点赞过了
-        Boolean userLike = stringRedisTemplate.opsForSet().isMember(BLOG_LIKED_KEY + id, userId.toString());
-        if(Boolean.TRUE.equals(userLike)){
+        Double score = stringRedisTemplate.opsForZSet().score(BLOG_LIKED_KEY + id, userId.toString());
+        if(score != null){
             // 3.1.用户点赞过了，取消点赞
             boolean success = update().setSql("liked = liked - 1").eq("id", id).update();
             if(success){
-                stringRedisTemplate.opsForSet().remove(BLOG_LIKED_KEY + id, userId.toString());
+                stringRedisTemplate.opsForZSet().remove(BLOG_LIKED_KEY + id, userId.toString());
             }
             return Result.ok("已取消点赞");
         }else{
             // 3.2.用户没有点赞过，点赞点赞
             boolean success = update().setSql("liked = liked + 1").eq("id", id).update();
-            // 3.3.将当前用户添加到给博客点赞的set集合中
+            // 3.3.将当前用户添加到给博客点赞的zset集合中
             if(success){
-                stringRedisTemplate.opsForSet().add(BLOG_LIKED_KEY + id, userId.toString());
+                stringRedisTemplate.opsForZSet().add(BLOG_LIKED_KEY + id, userId.toString(), System.currentTimeMillis());
             }
             return Result.ok("点赞成功");
         }
     }
 
+    /**
+     * 查询点赞用户
+     * @param id 博客id
+     * @return
+     */
+    @Override
+    public Result queryBlogLikes(Long id) {
+        // 1. 查询top5的点赞用户 zrange key 0 4
+        Set<String> top5 = stringRedisTemplate.opsForZSet().range(BLOG_LIKED_KEY + id, 0, 4);
+        if (top5 == null || top5.isEmpty()){
+            return Result.ok(Collections.emptyList());
+        }
+        // 2. 解析出其中的用户id
+        List<Long> ids = top5.stream().map(Long::valueOf).collect(Collectors.toList());
+        String idsStr = StrUtil.join(",", ids);
+        // 3. 根据用户id查询用户,封装用户信息为UserDTO,注意：查询用户时需要按照id的顺序进行查询（order by field(id, idsStr)）
+        List<UserDTO> userDTOList = userService.query().in("id", ids).last("order by field(id, " + idsStr + ")").list()
+                .stream().map(user -> BeanUtil.copyProperties(user, UserDTO.class)).collect(Collectors.toList());
+        // 4. 返回用户信息
+        return Result.ok(userDTOList);
+    }
+
+    /**
+     * 查询博客用户
+     * @param blog 封装了用户的name和icon的blog
+     */
     private void queryBlogUser(Blog blog) {
         Long userId = blog.getUserId();
         User user = userService.getById(userId);
         blog.setName(user.getNickName());
         blog.setIcon(user.getIcon());
+    }
+    /**
+     * 判断博客是否被点赞了,封装isLike字段
+     * @param blog 博客
+     */
+    private void isBlogLiked(Blog blog) {
+        UserDTO user = UserHolder.getUser();// 获取当前登录用户
+        if(user == null){// 未登录
+            return;
+        }
+        Long userId = user.getId();
+        Double score = stringRedisTemplate.opsForZSet().score(BLOG_LIKED_KEY + blog.getId(), userId.toString());
+        blog.setIsLike(score != null);
     }
 }
