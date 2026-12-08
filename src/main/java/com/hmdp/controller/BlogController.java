@@ -74,4 +74,17 @@ public class BlogController {
     public Result queryBlogLikes(@PathVariable("id") Long id) {
         return blogService.queryBlogLikes(id);
     }
+
+    @GetMapping("/of/user")
+    public Result queryBlogByUser(@RequestParam(value = "current", defaultValue = "1") Integer current,
+                                  @RequestParam("id") Long id) {
+        Page<Blog> page = blogService.query().eq("user_id", id).page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
+        return Result.ok(page.getRecords());
+    }
+
+    @GetMapping("/of/follow")
+    public Result queryBlogOfFollow(@RequestParam(value = "lastId") Integer id) {
+        //TODO 获取当前用户关注的用户
+        return Result.ok("功能开发中");
+    }
 }

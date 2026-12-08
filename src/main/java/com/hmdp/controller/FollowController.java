@@ -39,4 +39,15 @@ public class FollowController {
     public Result isFollow(@PathVariable("id") Long followUserId){
         return followService.isFollow(followUserId);
     }
+
+    /**
+     * 获取双向关注的用户
+     * @param id
+     * @return
+     */
+    @GetMapping("/common/{id}")
+    public Result commonFollowees(@PathVariable("id") Long id){
+        //TODO 获取双向关注的用户
+        return followService.commonFollowees(id);
+    }
 }

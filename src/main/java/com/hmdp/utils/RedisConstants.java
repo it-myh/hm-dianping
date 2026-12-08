@@ -37,6 +37,9 @@ public class RedisConstants {
     // 博客点赞缓存key
     public static final String BLOG_LIKED_KEY = "blog:liked:";
 
+    // 缓存登入用户的关注列表
+    public static final String USER_FOLLOW_KEY = "user:follow:";
+
     // 新闻缓存key
     public static final String FEED_KEY = "feed:";
 

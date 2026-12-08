@@ -1,6 +1,7 @@
 package com.hmdp.controller;
 
 
+import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.RandomUtil;
 import cn.hutool.system.SystemUtil;
 import com.hmdp.dto.LoginFormDTO;
@@ -87,4 +88,17 @@ public class UserController {
         // 返回
         return Result.ok(info);
     }
+
+    /**
+     * 根据id获取用户信息
+     * @param id
+     * @return
+     */
+    @GetMapping("/{id}")
+    public Result selectUserById(@PathVariable("id") Long id){
+        User user = userService.getById(id);
+        UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
+        return Result.ok(userDTO);
+    }
+
 }
