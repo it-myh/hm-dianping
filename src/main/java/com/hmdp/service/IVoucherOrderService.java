@@ -26,4 +26,12 @@ public interface IVoucherOrderService extends IService<VoucherOrder> {
      * @return
      */
     Result createVoucherOrder(Long voucherId);
+
+    /**
+     * 订单落库（扣库存 + 保存订单），必须在事务中执行
+     * @param orderId 订单id
+     * @param userId 下单用户id
+     * @param voucherId 优惠券id
+     */
+    void createOrderDb(Long orderId, Long userId, Long voucherId);
 }

@@ -17,6 +17,7 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.RedisSystemException;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +60,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private RedisIdWorker redisIdWorker;
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
+    // 自注入代理对象：调用 createOrderDb 必须走代理，@Transactional 才会生效
+    // @Lazy 延迟解析，避免自注入造成的循环依赖问题
+    @Autowired
+    @Lazy
+    private IVoucherOrderService self;
     /*@Autowired
     private RedisLockUtil redisLockUtil;*/
     /*@Autowired
@@ -76,15 +83,26 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     }
     // 优雅关闭标志：@PreDestroy 时置为 false，循环检测到后退出
     private volatile boolean running = true;
+    // pending-list 消息最大重试次数，超过后 ACK 丢弃并告警，避免毒消息一直占着队首阻塞消费
+    private static final int MAX_PENDING_RETRY = 3;
+    // pending-list 重试失败后的等待时间（毫秒），避免空转刷日志
+    private static final long PENDING_RETRY_SLEEP_MS = 500;
+    // pending-list 消息的重试次数，key 为消息id，ACK 成功后移除，避免内存堆积
+    private final Map<String, Integer> pendingRetryCount = new ConcurrentHashMap<>();
 
     /**
      * 后台消费线程：XREADGROUP 消费 Stream，数据库落库 + XACK
+     * 每轮循环先重试 pending-list（上次消费失败未 ACK 的消息），再消费新消息
      */
     @PostConstruct
     public void streamConsumer() {
         new Thread(() -> {
             while (running) {
                 try {
+                    // 1. 先处理 pending-list，把上次消费失败、没 ACK 的消息重试掉，避免消息丢失
+                    handlePendingList();
+
+                    // 2. 再读取新消息，">" 只返回还没投递给本消费组的消息
                     List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
                             Consumer.from(RedisConstants.STREAM_ORDER_GROUP, RedisConstants.STREAM_ORDER_CONSUMER),
                             StreamReadOptions.empty()
@@ -96,28 +114,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                         continue;
                     }
 
-                    MapRecord<String, Object, Object> record = records.get(0);
-                    Map<Object, Object> value = record.getValue();
-                    Long orderId   = Long.parseLong(value.get("id").toString());
-                    Long voucherId = Long.parseLong(value.get("voucherId").toString());
-                    Long userId    = Long.parseLong(value.get("userId").toString());
-
-                    createOrderDb(orderId, userId, voucherId);
-
-                    stringRedisTemplate.opsForStream()
-                            .acknowledge(RedisConstants.STREAM_ORDER_QUEUE, RedisConstants.STREAM_ORDER_GROUP, record.getId());
+                    // 消费失败时不会 ACK，消息留在 pending-list，由下一轮的 handlePendingList 重试
+                    handleRecord(records.get(0));
 
                 } catch (RuntimeException e) {
-                    String msg = String.valueOf(e.getMessage());
-                    boolean connClosed = e instanceof IllegalStateException
-                            || e instanceof RedisSystemException
-                            || e instanceof RedisConnectionFailureException
-                            || msg.contains("Connection closed")
-                            || msg.contains("was destroyed")
-                            || msg.contains("Connection failure")
-                            || msg.contains("Unable to connect");
-
-                    if (connClosed) {
+                    if (isConnectionClosed(e)) {
                         if (!running) {
                             log.info("应用正在关闭，Stream 消费者线程退出");
                         } else {
@@ -127,11 +128,99 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     }
 
                     log.error("stream消费异常，消息留在pending等待重试", e);
-                    try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                    sleep(500);
                 }
             }
             log.info("Stream 消费者线程已完全退出");
         }, "stream-order-consumer").start();
+    }
+
+    /**
+     * 处理 pending-list：用具体的 ID（"0"）读取本消费者已投递但未 ACK 的消息
+     * 注意：这里不能加 block()，pending-list 为空时要立即返回，否则会卡住新消息的消费
+     */
+    private void handlePendingList() {
+        List<MapRecord<String, Object, Object>> records = stringRedisTemplate.opsForStream().read(
+                Consumer.from(RedisConstants.STREAM_ORDER_GROUP, RedisConstants.STREAM_ORDER_CONSUMER),
+                StreamReadOptions.empty().count(1),
+                StreamOffset.create(RedisConstants.STREAM_ORDER_QUEUE, ReadOffset.from("0"))
+        );
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+
+        MapRecord<String, Object, Object> record = records.get(0);
+        String recordId = record.getId().getValue();
+        int retryCount = pendingRetryCount.merge(recordId, 1, Integer::sum);
+
+        // 重试次数用尽：直接 ACK 掉这条消息，否则它会一直排在 pending-list 队首，后面的消息永远读不到
+        if (retryCount > MAX_PENDING_RETRY) {
+            log.error("pending消息重试超过{}次，放弃并ACK，需要人工补偿，recordId:{}, value:{}",
+                    MAX_PENDING_RETRY, recordId, record.getValue());
+            ackRecord(record.getId());
+            pendingRetryCount.remove(recordId);
+            return;
+        }
+
+        log.warn("开始第{}次重试pending消息，recordId:{}", retryCount, recordId);
+        try {
+            handleRecord(record);
+            pendingRetryCount.remove(recordId);
+        } catch (RuntimeException e) {
+            // 连接不可用直接抛出去，让外层循环退出
+            if (isConnectionClosed(e)) {
+                throw e;
+            }
+            // 重试失败：不 ACK，消息继续留在 pending-list，等待下一轮重试
+            log.error("pending消息第{}次重试失败，仍留在pending-list，recordId:{}", retryCount, recordId, e);
+            sleep(PENDING_RETRY_SLEEP_MS);
+        }
+    }
+
+    /**
+     * 处理单条消息：解析 -> 数据库落库 -> XACK
+     * createOrderDb 内部有"订单已存在则跳过"的兜底，所以重复消费不会重复下单
+     */
+    private void handleRecord(MapRecord<String, Object, Object> record) {
+        Map<Object, Object> value = record.getValue();
+        Long orderId   = Long.parseLong(value.get("id").toString());
+        Long voucherId = Long.parseLong(value.get("voucherId").toString());
+        Long userId    = Long.parseLong(value.get("userId").toString());
+
+        // 必须通过代理对象调用，@Transactional 才会生效；直接 this.createOrderDb() 不走事务
+        self.createOrderDb(orderId, userId, voucherId);
+
+        // 事务提交成功后再 ACK，保证“落库成功”与“消息确认”顺序一致
+        ackRecord(record.getId());
+    }
+
+    /**
+     * 确认消息：XACK，从 pending-list 中移除
+     */
+    private void ackRecord(RecordId recordId) {
+        stringRedisTemplate.opsForStream()
+                .acknowledge(RedisConstants.STREAM_ORDER_QUEUE, RedisConstants.STREAM_ORDER_GROUP, recordId);
+    }
+
+    /**
+     * 判断异常是否为 Redis 连接不可用（连接不可用时消费线程直接退出）
+     */
+    private static boolean isConnectionClosed(Throwable e) {
+        String msg = String.valueOf(e.getMessage());
+        return e instanceof IllegalStateException
+                || e instanceof RedisSystemException
+                || e instanceof RedisConnectionFailureException
+                || msg.contains("Connection closed")
+                || msg.contains("was destroyed")
+                || msg.contains("Connection failure")
+                || msg.contains("Unable to connect");
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ignored) {
+        }
     }
 
     @PreDestroy

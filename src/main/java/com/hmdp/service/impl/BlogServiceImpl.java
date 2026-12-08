@@ -113,7 +113,7 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     }
 
     /**
-     * 查询点赞用户
+     * 查询点赞用户排行榜
      * @param id 博客id
      * @return
      */
