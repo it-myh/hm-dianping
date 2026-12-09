@@ -4,6 +4,7 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.hmdp.dto.Result;
+import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
 import com.hmdp.entity.Blog;
 import com.hmdp.entity.Follow;
@@ -17,7 +18,10 @@ import com.hmdp.utils.SystemConstants;
 import com.hmdp.utils.UserHolder;
 import jakarta.annotation.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -42,6 +46,54 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
     @Resource
     private IFollowService followService;
 
+    /**
+     * 查询关注人的笔记
+     * @param max 上一次查询的最小时间戳
+     * @param offset 第一次查询时为0，之后每次查询时为上一次查询返回的offset
+     * @return
+     */
+    @Override
+    public Result queryBlogOfFollow(Long max, Integer offset) {
+        // 1.获取当前用户
+        Long userId = UserHolder.getUser().getId();
+        // 2.查看当前用户的信箱，将信箱中的笔记按照时间戳排序
+        Set<ZSetOperations.TypedTuple<String>> typedTuples = stringRedisTemplate.opsForZSet()
+                .reverseRangeByScoreWithScores(FEED_KEY + userId, 0, max, offset, 2);
+        // 3.判断信箱里面是否有笔记
+        if (typedTuples == null || typedTuples.isEmpty()) {
+            return Result.ok();
+        }
+        // 4.解析出来blogIds（用于展示笔记）和minScore(这里最小指的是下一次的max)和offset(下一次的offset)
+        List<Long> blogIds = new ArrayList<>(typedTuples.size()); // 用于存储blogId
+        int newOffset = 1;
+        long minScore = 0;
+        for (ZSetOperations.TypedTuple<String> tuple : typedTuples){ // 5,4,4,2,2
+            String blogId = tuple.getValue();
+            blogIds.add(Long.valueOf(blogId));
+            long score = tuple.getScore().longValue();
+            if(score == minScore){// 如果当前的时间撮等于最小值
+                newOffset++;// 那么offset就加1
+            }else{
+                minScore = score; // 如果当前的时间撮不等于最小值，那么最小值就更新（应为大小是从大到小排序的）
+                newOffset = 1; // 然后offset就重新计数
+            }
+        }
+        // 5.然后根据ids查询blog
+        List<Blog> blogs = query().in("id", blogIds).last("order by field(id, " + StrUtil.join(",", blogIds) + ")").list();
+        for (Blog blog : blogs) {
+            // 6.封装blog的用户信息，name和icon
+            queryBlogUser(blog);
+            // 7.判断blog是否被点赞了,封装isLike字段
+            isBlogLiked(blog);
+        }
+        return Result.ok(new ScrollResult(blogs, minScore, newOffset));
+    }
+
+    /**
+     * 保存笔记
+     * @param blog 将笔记按照时间戳排序加入粉丝的feed流
+     * @return
+     */
     @Override
     public Result saveBlog(Blog blog) {
         // 1.获取登录用户

@@ -76,9 +76,15 @@ public class BlogController {
         return Result.ok(page.getRecords());
     }
 
+    /**
+     * 根据用户关注的用户查询博客列表
+     * @param max 最新时间（时间戳）
+     * @return
+     */
     @GetMapping("/of/follow")
-    public Result queryBlogOfFollow(@RequestParam(value = "lastId") Integer id) {
-        //TODO 获取当前用户关注的用户
-        return Result.ok("功能开发中");
+    public Result queryBlogOfFollow(@RequestParam(value = "lastId") Long max,
+                                    @RequestParam(value = "offset", defaultValue = "0") Integer offset
+    ) {
+        return blogService.queryBlogOfFollow(max, offset);
     }
 }
